@@ -9,7 +9,7 @@ let musicStep = 0;
 
 // A slow hijaz-flavoured pluck pattern (D, Eb, F#, G, A, Bb, C).
 const SCALE = [146.83, 155.56, 185.0, 196.0, 220.0, 233.08, 261.63, 293.66];
-const MELODY = [0, 2, 4, 3, 2, 1, 2, -1, 0, 2, 4, 7, 4, 3, 2, -1];
+const MELODY = [0, 2, 4, 3, 2, 1, 2, -1, 0, 2, 4, 7, 4, 3, 2, -1, 4, 2, 0, 2, 7, 4, 3, 2];
 
 export function initAudio() {
   if (ctx) {
@@ -77,6 +77,8 @@ export const sfx = {
   miss() { noiseBurst(0.18, 0.12, 2400); },
   heal() { tone(523, 0.18, "sine", 0.14); setTimeout(() => tone(784, 0.22, "sine", 0.14), 90); },
   buff() { tone(392, 0.2, "triangle", 0.14); setTimeout(() => tone(587, 0.24, "triangle", 0.12), 80); },
+  storm() { noiseBurst(0.4, 0.22, 700); tone(196, 0.35, "sawtooth", 0.08, 98); },
+  relic() { [659, 880, 1175].forEach((f, i) => setTimeout(() => tone(f, 0.26, "sine", 0.15), i * 110)); },
   death() { tone(220, 0.4, "triangle", 0.18, 55); },
   levelUp() { [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => tone(f, 0.22, "triangle", 0.15), i * 95)); },
   victory() { [392, 523, 659, 784].forEach((f, i) => setTimeout(() => tone(f, 0.34, "triangle", 0.16), i * 140)); },

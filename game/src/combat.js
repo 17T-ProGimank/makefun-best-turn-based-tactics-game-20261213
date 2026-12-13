@@ -1,10 +1,13 @@
 // combat.js — damage forecasts, attack/ability resolution, healing.
 // The forecast panel and the resolver share forecastAttack(), so the
-// numbers the player sees are exactly the numbers that resolve.
+// numbers the player sees (flank, pincer, relics, terrain) are exactly
+// the numbers that resolve.
 
 import { ABILITIES, terrainAt } from "./data.js";
 import { addStatus, classOf, gainXp, hasStatus, killUnit, logEvent, manhattan } from "./state.js";
 import { canAttackFrom } from "./pathfinding.js";
+import { comboBonus } from "./combos.js";
+import { hasRelic } from "./relics.js";
 
 export function shieldReduction(unit) {
   const s = unit.statuses.find((st) => st.kind === "shield");
@@ -23,43 +26,54 @@ export function terrainAvoid(battle, unit) {
   return terrain ? terrain.avoid : 0;
 }
 
-// Warden aura: allies beside a living Warden take 2 less damage.
+// Warden aura: allies beside a living Warden take 2 less damage
+// (3 with the Warden Sigil relic).
 export function auraDefense(battle, unit) {
   if (unit.classId === "warden") return 0;
   const warden = battle.units.find(
     (u) => u.alive && u.team === unit.team && u.classId === "warden" && manhattan(u.x, u.y, unit.x, unit.y) === 1
   );
-  return warden ? 2 : 0;
+  if (!warden) return 0;
+  return unit.team === "player" && hasRelic(battle.campaign, "wardensigil") ? 3 : 2;
 }
 
-// One strike's numbers. abilityId may modify damage/hit or ignore cover.
+// One strike's numbers. abilityId may modify damage/hit or ignore cover;
+// comboBonus adds flank/pincer/ambush, relics add crit/hit, blind cuts hit.
 export function strikeNumbers(battle, attacker, defender, abilityId) {
   const cls = classOf(attacker);
   let power = attacker.atk;
-  let hit = cls.hit;
+  let hit = cls.hit + (attacker.hitBonus || 0);
   let ignoreTerrain = false;
   if (abilityId === "pierce") { power += 4; ignoreTerrain = true; }
+  if (abilityId === "glassshot") { power += 3; ignoreTerrain = true; }
   if (abilityId === "dive") { power += 5; hit += 15; }
   if (abilityId === "slam") { power += 6; hit -= 5; }
   if (abilityId === "volley") { power = Math.ceil(power * 0.85); }
+  if (abilityId === "sandstorm" || abilityId === "shardstorm") { power = Math.ceil(power * 0.9); }
+  const combo = comboBonus(battle, attacker, defender);
+  power += combo.damage;
+  hit += combo.hit;
+  if (hasStatus(attacker, "blind")) hit -= 20;
   const cover = ignoreTerrain ? 0 : terrainDefense(battle, defender);
   const reduction = defender.def + cover + auraDefense(battle, defender) + shieldReduction(defender);
   const damage = Math.max(1, power - reduction);
   const hitChance = Math.max(35, Math.min(100, hit - terrainAvoid(battle, defender) - Math.max(0, defender.spd - attacker.spd)));
-  return { damage, hitChance, critChance: cls.crit, critDamage: Math.ceil(damage * 1.6) };
+  const critChance = cls.crit + (attacker.critBonus || 0);
+  return { damage, hitChance, critChance, critDamage: Math.ceil(damage * 1.6), combo };
 }
 
 // Full forecast: the strike, whether the defender can counter from where
 // they stand, and the counter's numbers. Shown verbatim in the HUD.
 export function forecastAttack(battle, attacker, defender, abilityId) {
   const strike = strikeNumbers(battle, attacker, defender, abilityId || null);
-  const canCounter = abilityId !== "dive" && defender.alive &&
+  const canCounter = abilityId !== "dive" && defender.alive && !classOf(defender).passive &&
     canAttackFrom(battle, defender, defender.x, defender.y, attacker);
   const counter = canCounter ? strikeNumbers(battle, defender, attacker, null) : null;
   return {
     attacker, defender, abilityId: abilityId || null,
     damage: strike.damage, hitChance: strike.hitChance,
     critChance: strike.critChance, critDamage: strike.critDamage,
+    combo: strike.combo,
     kills: strike.damage >= defender.hp,
     counter,
     defenderTerrain: terrainAt(battle.chapter, defender.x, defender.y),
@@ -81,7 +95,8 @@ function applyStrike(battle, attacker, defender, abilityId, events) {
   defender.hp -= damage;
   if (attacker.team === "player") battle.stats.damageDealt += damage;
   if (defender.team === "player") battle.stats.damageTaken += damage;
-  const text = `${attacker.name} hits ${defender.name} for ${damage}${crit ? " CRIT!" : ""}.`;
+  const flankNote = nums.combo.flank ? " FLANK!" : nums.combo.ambush ? " AMBUSH!" : "";
+  const text = `${attacker.name} hits ${defender.name} for ${damage}${crit ? " CRIT!" : ""}${flankNote}`;
   logEvent(battle, text);
   events.push({ type: crit ? "crit" : "hit", unit: defender, from: attacker, amount: damage, text });
   if (attacker.team === "player" && defender.team === "enemy") gainXp(battle, attacker, 8);
@@ -90,12 +105,14 @@ function applyStrike(battle, attacker, defender, abilityId, events) {
   return damage;
 }
 
+// Bosses enrage below 40% HP (softened from round 1's half-HP +3 ATK):
+// +2 ATK, +2 SPD, once.
 export function checkBossEnrage(battle, unit, events) {
-  if (classOf(unit).boss && unit.alive && !unit.enraged && unit.hp <= unit.maxHp / 2) {
+  if (classOf(unit).boss && unit.alive && !unit.enraged && unit.hp <= unit.maxHp * 0.4) {
     unit.enraged = true;
-    unit.atk += 3;
+    unit.atk += 2;
     unit.spd += 2;
-    const text = `${unit.name} ENRAGES below half HP: +3 ATK, +2 SPD!`;
+    const text = `${unit.name} ENRAGES below 40% HP: +2 ATK, +2 SPD!`;
     logEvent(battle, text);
     if (events) events.push({ type: "enrage", unit, text });
   }
@@ -107,15 +124,16 @@ export function resolveAttack(battle, attacker, defender, abilityId) {
   const events = [];
   const dealt = applyStrike(battle, attacker, defender, abilityId || null, events);
 
-  if (abilityId === "volley") {
+  const splashKinds = { volley: 0.6, sandstorm: 0.6, shardstorm: 0.6 };
+  if (splashKinds[abilityId]) {
     const splash = battle.units.filter(
       (u) => u.alive && u.team === defender.team && u.id !== defender.id && manhattan(u.x, u.y, defender.x, defender.y) === 1
     );
     for (const extra of splash) {
-      const dmg = Math.max(1, Math.ceil(strikeNumbers(battle, attacker, extra, "volley").damage * 0.6));
+      const dmg = Math.max(1, Math.ceil(strikeNumbers(battle, attacker, extra, abilityId).damage * splashKinds[abilityId]));
       const applied = Math.min(extra.hp, dmg);
       extra.hp -= applied;
-      const text = `Volley splashes ${extra.name} for ${applied}.`;
+      const text = `${ABILITIES[abilityId].name} splashes ${extra.name} for ${applied}.`;
       logEvent(battle, text);
       events.push({ type: "hit", unit: extra, from: attacker, amount: applied, text });
       checkBossEnrage(battle, extra, events);
@@ -138,10 +156,15 @@ export function resolveAttack(battle, attacker, defender, abilityId) {
       logEvent(battle, `${defender.name} is stunned and will lose its next turn.`);
       events.push({ type: "status", unit: defender, kind: "stun", text: "Stunned!" });
     }
+    if (abilityId === "sandstorm" || abilityId === "shardstorm") {
+      addStatus(defender, "blind", 2, 20);
+      logEvent(battle, `${defender.name} is blinded (-20 hit, 2 turns).`);
+      events.push({ type: "status", unit: defender, kind: "blind", text: "Blinded!" });
+    }
   }
 
   // Counterattack if the defender survived and can reach the attacker.
-  if (defender.alive && attacker.alive && abilityId !== "dive" &&
+  if (defender.alive && attacker.alive && abilityId !== "dive" && !classOf(defender).passive &&
       canAttackFrom(battle, defender, defender.x, defender.y, attacker)) {
     const counterEvents = [];
     applyStrike(battle, defender, attacker, null, counterEvents);
@@ -173,6 +196,23 @@ export function resolveBulwark(battle, warden) {
   }
   logEvent(battle, `${warden.name} raises Bulwark over ${shielded.length} unit(s).`);
   if (warden.team === "player") gainXp(battle, warden, 8);
+  return events;
+}
+
+// Dune Wall: the Sandcaller's sand rampart shields and mends the line.
+export function resolveDunewall(battle, caller) {
+  const events = [];
+  const covered = battle.units.filter(
+    (u) => u.alive && u.team === caller.team && manhattan(u.x, u.y, caller.x, caller.y) <= 1
+  );
+  for (const u of covered) {
+    addStatus(u, "shield", 2, 3);
+    const healed = Math.min(3, u.maxHp - u.hp);
+    u.hp += healed;
+    events.push({ type: "buff", unit: u, text: `${u.name} behind the dune wall (-3 dmg${healed ? `, +${healed} HP` : ""}).` });
+  }
+  logEvent(battle, `${caller.name} raises a Dune Wall over ${covered.length} unit(s).`);
+  if (caller.team === "player") gainXp(battle, caller, 8);
   return events;
 }
 

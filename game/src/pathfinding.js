@@ -10,7 +10,9 @@ export const tileKey = (x, y) => x + "," + y;
 export function moveCostFor(battle, unit, x, y) {
   const terrain = terrainAt(battle.chapter, x, y);
   if (!terrain) return 99;
-  if (classOf(unit).flying) return 1;
+  const cls = classOf(unit);
+  if (cls.flying) return 1;
+  if (cls.burrow && terrain.moveCost < 99) return 1; // tunnels under slow ground
   return terrain.moveCost;
 }
 
@@ -65,12 +67,14 @@ export function pathTo(reach, x, y) {
   return path;
 }
 
-// Effective attack range, including the lookout-rock bonus for ranged units.
+// Effective attack range: lookout rock and the Far Lens relic each extend
+// ranged units by one tile.
 export function attackRangeAt(battle, unit, x, y) {
   const cls = classOf(unit);
   let [min, max] = cls.range;
   const terrain = terrainAt(battle.chapter, x, y);
   if (terrain && terrain.high && max >= 2) max += 1;
+  if (max >= 2) max += unit.rangeBonus || 0;
   return [min, max];
 }
 
@@ -97,7 +101,7 @@ export function canAttackFrom(battle, unit, fromX, fromY, target) {
 export function computeThreatTiles(battle, team) {
   const threat = new Set();
   for (const unit of battle.units) {
-    if (!unit.alive || unit.team !== team) continue;
+    if (!unit.alive || unit.team !== team || classOf(unit).passive) continue;
     const reach = computeMoveRange(battle, unit);
     for (const tile of reach.values()) {
       for (const t of tilesInRange(battle, unit, tile.x, tile.y)) {

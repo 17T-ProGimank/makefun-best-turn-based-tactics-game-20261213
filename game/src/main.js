@@ -1,15 +1,22 @@
 // main.js — game controller: screens, turn flow, player interaction
-// state machine, enemy activation, animation timing and the render loop.
+// state machine, enemy activation, relic drafting, telegraphed-intent
+// refresh, animation timing and the render loop.
 
-import { ABILITIES, CHAPTERS, DIFFICULTIES } from "./data.js";
+import { ABILITIES, DIFFICULTIES } from "./data.js";
+import { CHAPTERS } from "./chapters.js";
 import {
   advanceTurn, checkSeize, commitChapterResults, createBattle,
   createCampaign, currentUnit, livingTeam, logEvent,
   manhattan, tickActivationStart, unitAt,
 } from "./state.js";
 import { canAttackFrom, computeMoveRange, computeThreatTiles, pathTo, tileKey, tilesInRange } from "./pathfinding.js";
-import { abilityReady, forecastAttack, isStunned, resolveAttack, resolveBulwark, resolveHeal, startCooldown } from "./combat.js";
+import {
+  abilityReady, forecastAttack, isStunned, resolveAttack, resolveBulwark,
+  resolveDunewall, resolveHeal, startCooldown,
+} from "./combat.js";
 import { executePlan, planActivation } from "./ai.js";
+import { computeIntents } from "./intents.js";
+import { draftOffers } from "./relics.js";
 import { LAYOUT, drawBoard, drawFloaters } from "./render.js";
 import {
   drawBanner, drawBottomStrip, drawEndScreen, drawHelpOverlay,
@@ -30,9 +37,11 @@ const ui = {
   phase: "move",
   currentId: -1, selectedId: -1, currentUnit: null, displayUnit: null,
   moveRange: null, attackTiles: null, healTiles: null, threatTiles: null,
-  showDanger: false, hoverTile: null, cursorTile: { x: 0, y: 0 }, pathPreview: null,
+  showDanger: false, showIntents: true, intents: [],
+  hoverTile: null, cursorTile: { x: 0, y: 0 }, pathPreview: null,
   forecast: null, forecastTarget: null, pendingAbility: null,
   canUndo: false, undoPos: null, hasMoved: false,
+  relicDraft: [], relicChosen: null,
   buttons: [], mouse: { x: 0, y: 0 },
   floaters: [], lunges: new Map(), deaths: new Map(), anim: null,
   banner: null, help: false, paused: false, busy: false, shotMode: false,
@@ -70,10 +79,12 @@ function addFloaters(events) {
   if (events.some((e) => e.type === "death")) sfx.death();
 }
 
+// Recompute overlays + telegraphed intents for the acting hero.
 function refreshOverlays() {
   const unit = ui.currentUnit;
   if (!unit || !ui.battle) return;
   ui.threatTiles = computeThreatTiles(ui.battle, "enemy");
+  ui.intents = ui.showIntents ? computeIntents(ui.battle) : [];
   if (ui.phase === "move") {
     ui.moveRange = computeMoveRange(ui.battle, unit);
     ui.attackTiles = tilesInRange(ui.battle, unit, unit.x, unit.y);
@@ -93,6 +104,8 @@ function startBattle(chapterIndex, seed) {
   ui.floaters = [];
   ui.deaths.clear();
   ui.lunges.clear();
+  ui.relicDraft = [];
+  ui.relicChosen = null;
   if (!ui.shotMode) {
     banner(ui.battle.chapter.title, ui.battle.chapter.objective);
     beginActivation();
@@ -154,10 +167,16 @@ function endActivation() {
 
 function finishBattle() {
   const battle = ui.battle;
+  const firstClear = battle.over === "victory" && !ui.campaign.cleared.includes(battle.chapterIndex);
   commitChapterResults(battle);
   ui.phase = "done";
   ui.moveRange = null;
   ui.attackTiles = null;
+  // Draft a relic after a first clear (not after the final chapter).
+  ui.relicDraft = firstClear && battle.chapterIndex < CHAPTERS.length - 1
+    ? draftOffers(ui.campaign, battle.chapterIndex)
+    : [];
+  ui.relicChosen = null;
   if (battle.over === "victory") sfx.victory(); else sfx.defeat();
   setTimeout(() => { ui.screen = "end"; }, ui.shotMode ? 0 : 1100);
 }
@@ -187,6 +206,7 @@ function playerAttack(target) {
   const unit = ui.currentUnit;
   const abilityId = ui.pendingAbility;
   if (abilityId) startCooldown(unit, abilityId);
+  if (abilityId === "sandstorm") sfx.storm();
   ui.forecast = null;
   ui.forecastTarget = null;
   ui.pendingAbility = null;
@@ -230,7 +250,6 @@ const controller = {
     } else {
       ui.pathPreview = null;
     }
-    // Live forecast while hovering a foe in range.
     if ((ui.phase === "move" || ui.phase === "action" || ui.phase === "target") &&
         occupant && occupant.team === "enemy" && ui.currentUnit &&
         canAttackFrom(ui.battle, ui.currentUnit, ui.currentUnit.x, ui.currentUnit.y, occupant) &&
@@ -274,7 +293,6 @@ const controller = {
       } else sfx.error();
       return;
     }
-    // move / action phases
     if (occupant && occupant.team === "enemy" &&
         canAttackFrom(ui.battle, unit, unit.x, unit.y, occupant)) {
       setForecast(occupant);
@@ -332,8 +350,22 @@ const controller = {
       ui.campaign.difficulty = DIFFICULTIES[id.slice(11)];
       return;
     }
+    if (id.startsWith("relic:")) {
+      const relicId = id.slice(6);
+      if (!ui.relicChosen && ui.relicDraft.some((r) => r.id === relicId)) {
+        ui.campaign.relics.push(relicId);
+        ui.relicChosen = relicId;
+        sfx.relic();
+      }
+      return;
+    }
     if (ui.screen !== "battle" || ui.busy) return;
     if (id === "danger") { ui.showDanger = !ui.showDanger; refreshOverlays(); return; }
+    if (id === "intents") {
+      ui.showIntents = !ui.showIntents;
+      ui.intents = ui.showIntents ? computeIntents(ui.battle) : [];
+      return;
+    }
     const unit = ui.currentUnit;
     if (!unit || unit.team !== "player") return;
     if (id === "wait") {
@@ -360,10 +392,10 @@ const controller = {
     if (id.startsWith("ability:")) {
       const abilityId = id.slice(8);
       if (!abilityReady(unit, abilityId)) { sfx.error(); return; }
-      if (abilityId === "bulwark") {
-        startCooldown(unit, "bulwark");
+      if (abilityId === "bulwark" || abilityId === "dunewall") {
+        startCooldown(unit, abilityId);
         ui.busy = true;
-        addFloaters(resolveBulwark(ui.battle, unit));
+        addFloaters(abilityId === "bulwark" ? resolveBulwark(ui.battle, unit) : resolveDunewall(ui.battle, unit));
         sfx.buff();
         setTimeout(() => { ui.busy = false; endActivation(); }, 650);
         return;
@@ -413,8 +445,9 @@ const controller = {
       return true;
     }
     if (ui.paused || ui.busy) return false;
-    const moves = { arrowup: [0, -1], w: [0, -1], arrowdown: [0, 1], s: [0, 1], arrowleft: [-1, 0], a: [-1, 0], arrowright: [1, 0], d: null };
     if (key === "d") { controller.clickButton("danger"); return true; }
+    if (key === "i") { controller.clickButton("intents"); return true; }
+    const moves = { arrowup: [0, -1], w: [0, -1], arrowdown: [0, 1], s: [0, 1], arrowleft: [-1, 0], a: [-1, 0] };
     if (moves[key]) {
       const [dx, dy] = moves[key];
       ui.cursorTile = {
@@ -477,7 +510,7 @@ function frame(now) {
   } else if (ui.screen === "end") {
     drawEndScreen(ctx, ui, now);
   } else if (ui.battle) {
-    ctx.fillStyle = "#f2d492";
+    ctx.fillStyle = ui.battle.chapter.night ? "#23204a" : "#f2d492";
     ctx.fillRect(0, 0, LAYOUT.width, LAYOUT.height);
     drawTopBar(ctx, ui);
     drawBoard(ctx, ui, now);

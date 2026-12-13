@@ -1,8 +1,14 @@
 // state.js — battle state construction, initiative order, XP/levels,
 // status-effect bookkeeping and win/lose evaluation. Pure logic, no DOM.
 
-import { BOARD_W, BOARD_H, CLASSES, CHAPTERS, DIFFICULTIES, HEROES, terrainAt } from "./data.js";
+import { BOARD_W, BOARD_H, DIFFICULTIES, terrainAt } from "./data.js";
+import { CARAVAN_WAGON, HEROES, HERO_CLASSES } from "./heroes.js";
+import { ENEMY_CLASSES } from "./enemies.js";
+import { CHAPTERS } from "./chapters.js";
+import { applyKillRelics, relicBonuses } from "./relics.js";
 import { createRng } from "./rng.js";
+
+export const CLASSES = { ...HERO_CLASSES, ...ENEMY_CLASSES, wagon: CARAVAN_WAGON };
 
 let nextUnitId = 1;
 
@@ -17,11 +23,14 @@ export function makeUnit(classId, name, team, x, y, level, bonus) {
     level: lv, xp: 0,
     maxHp, hp: maxHp,
     atk: c.atk + (lv - 1) + (b.atk || 0),
-    def: c.def + Math.floor((lv - 1) / 2),
+    def: c.def + Math.floor((lv - 1) / 2) + (b.def || 0),
     spd: c.spd + Math.floor((lv - 1) / 2),
-    move: c.move,
+    move: c.move + (b.move || 0),
+    critBonus: b.crit || 0,
+    hitBonus: b.hit || 0,
+    rangeBonus: b.range || 0,
     cooldowns: {},
-    statuses: [], // {kind: poison|burn|stun|shield, turns, amount}
+    statuses: [], // {kind: poison|burn|stun|shield|blind, turns, amount}
     alive: true,
     acted: false,
     enraged: false,
@@ -39,23 +48,29 @@ export function createCampaign(difficultyId, seed) {
     chapterIndex: 0,
     heroes: HEROES.map((h) => ({ classId: h.classId, name: h.name, level: 1, xp: 0, fallen: false })),
     cleared: [],
+    relics: [],
   };
 }
 
-// Build one chapter battle. Hero levels/XP come from the campaign roster;
-// a hero who fell last chapter returns at half HP (permadeath-lite).
+// Build one chapter battle. Hero levels/XP come from the campaign roster,
+// relic bonuses are baked into hero stats, a hero who fell last chapter
+// returns at half HP (permadeath-lite), and chapter 4 fields its wagons.
 export function createBattle(campaign, chapterIndex, seed) {
   const chapter = CHAPTERS[chapterIndex];
   const diff = campaign.difficulty;
+  const bonuses = relicBonuses(campaign);
   const units = [];
   chapter.heroes.forEach(([x, y], i) => {
     const roster = campaign.heroes[i];
-    const u = makeUnit(roster.classId, roster.name, "player", x, y, roster.level);
+    const u = makeUnit(roster.classId, roster.name, "player", x, y, roster.level, bonuses);
     u.xp = roster.xp;
     u.rosterIndex = i;
     if (roster.fallen) u.hp = Math.ceil(u.maxHp / 2);
     units.push(u);
   });
+  for (const [x, y] of chapter.wagons || []) {
+    units.push(makeUnit("wagon", "Salt Wagon", "player", x, y, 1));
+  }
   for (const e of chapter.enemies) {
     const lv = 1 + chapterIndex + (CLASSES[e.classId].boss ? 1 : 0);
     const u = makeUnit(e.classId, e.name, "enemy", e.x, e.y, lv, { hp: diff.enemyHp, atk: diff.enemyAtk });
@@ -79,11 +94,11 @@ export function createBattle(campaign, chapterIndex, seed) {
   return battle;
 }
 
-// Initiative: every living unit acts once per round, fastest first.
-// Ties break player-first, then by id, so the order is deterministic.
+// Initiative: every living, non-passive unit acts once per round, fastest
+// first. Ties break player-first, then by id, so the order is deterministic.
 export function computeOrder(battle) {
   return battle.units
-    .filter((u) => u.alive)
+    .filter((u) => u.alive && !classOf(u).passive)
     .sort((a, b) => b.spd - a.spd || (a.team === b.team ? a.id - b.id : a.team === "player" ? -1 : 1))
     .map((u) => u.id);
 }
@@ -166,14 +181,17 @@ export function killUnit(battle, unit, killer, events) {
   unit.hp = 0;
   unit.alive = false;
   unit.statuses = [];
-  const text = unit.team === "player"
-    ? `${unit.name} has fallen! (returns next chapter at half HP)`
-    : `${unit.name} is defeated!`;
+  const text = unit.classId === "wagon"
+    ? "A salt wagon is smashed open! The caravan is ruined."
+    : unit.team === "player"
+      ? `${unit.name} has fallen! (returns next chapter at half HP)`
+      : `${unit.name} is defeated!`;
   logEvent(battle, text);
   if (events) events.push({ type: "death", unit, text });
   if (killer && killer.team === "player" && unit.team === "enemy") {
     battle.stats.kills++;
     gainXp(battle, killer, CLASSES[unit.classId].boss ? 60 : 26);
+    applyKillRelics(battle, killer, events);
   }
   checkBattleEnd(battle);
 }
@@ -183,7 +201,7 @@ export function xpForLevel(level) {
 }
 
 export function gainXp(battle, unit, amount) {
-  if (unit.team !== "player") return;
+  if (unit.team !== "player" || classOf(unit).passive) return;
   unit.xp += amount;
   let gained = battle.xpGains.find((g) => g.unitId === unit.id);
   if (!gained) {
@@ -205,9 +223,11 @@ export function gainXp(battle, unit, amount) {
 
 export function checkBattleEnd(battle) {
   if (battle.over) return battle.over;
-  const heroes = livingTeam(battle, "player");
+  const heroes = livingTeam(battle, "player").filter((u) => !classOf(u).passive);
   const foes = livingTeam(battle, "enemy");
+  const wagonDown = battle.units.some((u) => u.classId === "wagon" && !u.alive);
   if (heroes.length === 0) battle.over = "defeat";
+  else if (battle.chapter.kind === "defend" && wagonDown) battle.over = "defeat";
   else if (battle.chapter.kind === "boss") {
     if (!foes.some((u) => CLASSES[u.classId].boss)) battle.over = "victory";
   } else if (foes.length === 0) battle.over = "victory";
@@ -244,7 +264,7 @@ export function advanceTurn(battle) {
 // Persist hero progress back into the campaign roster after a chapter.
 export function commitChapterResults(battle) {
   for (const u of battle.units) {
-    if (u.team !== "player") continue;
+    if (u.team !== "player" || u.rosterIndex === undefined) continue;
     const roster = battle.campaign.heroes[u.rosterIndex];
     roster.level = u.level;
     roster.xp = u.xp;
