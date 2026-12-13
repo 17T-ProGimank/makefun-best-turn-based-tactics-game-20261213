@@ -39,5 +39,5 @@ const server = createServer(async (req, res) => {
 });
 
 server.listen(port, () => {
-  console.log(`Saltroad Tactics at http://localhost:${port}/`);
+  console.log(`Saltroad Tactics II at http://localhost:${port}/`);
 });

@@ -1,4 +1,4 @@
-// main.ts — hand-in program for Saltroad Tactics (Node 22, stdlib only).
+// main.ts — hand-in program for Saltroad Tactics II (Node 22, stdlib only).
 // Copies game/ and screenshots/ beside this file into the output directory
 // (MAKEFUN_OUTPUT_DIR outside the grader, /output inside it) and writes
 // dossier.json with the vendored make.fun library, using the scorer's caps.
@@ -36,7 +36,7 @@ if (existsSync(join(here, "screenshots"))) {
 
 try {
   writeFileSync(join(out, "dossier.json"), buildDossier(out, caps));
-  console.log("Saltroad Tactics: game/, screenshots/ and dossier.json written to " + out);
+  console.log("Saltroad Tactics II: game/, screenshots/ and dossier.json written to " + out);
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
   // buildDossier stops at its first refusal; report every problem found so
